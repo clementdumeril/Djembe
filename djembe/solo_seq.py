@@ -148,7 +148,7 @@ def nll_terms(out, nodes, hit, delta, inten):
 
 def train(windows: list[SeqWindow], *, K=4, position="full", helix=True, dim=64, layers=3, dropout=0.1, lr=2e-3,
           weight_decay=1e-4, epochs=40, batch_size=32, seed=0, device="cpu", model_fn=None) -> SoloGNN:
-    """Windows whose node features have extra columns (e.g. ``djembe.planner``'s base figure) get a wider input.
+    """Windows whose node features have extra columns (e.g. a base figure to follow) get a wider input.
 
     ``model_fn(n_in)`` builds another network with the same inputs and outputs (``djembe.archs``)."""
     torch.manual_seed(seed)

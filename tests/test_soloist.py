@@ -1,4 +1,4 @@
-"""J6: stroke-by-stroke soloist, graph model and transformer on the same information."""
+"""Stroke-by-stroke soloist: windows, graph model and transformer on the same information, study tasks."""
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -8,7 +8,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "experiments" / "j6"))
 torch = pytest.importorskip("torch")
 
 from djembe import solo, solo_seq, transformer as tf  # noqa: E402
@@ -87,11 +86,12 @@ def test_timing_lag1_sees_linked_deviations():
     assert solo.timing_lag1(linked) > 0.6 and abs(solo.timing_lag1(indep)) < 0.15
 
 
-def test_task_lists():
+def test_study_task_lists_and_models():
+    sys.path.insert(0, str(ROOT / "experiments" / "study"))
     import run
 
-    assert len(run.tasks("take", [0, 1, 2])) == 45 and len(run.tasks("piece", [0, 1, 2])) == 9
-    assert len(set(run.tasks("take_nopiece", [0, 1, 2]))) == 45
+    assert len(set(run.tasks("take", [0, 1, 2]))) == 45 and len(set(run.tasks("piece", [0, 1, 2]))) == 9
+    assert set(run.FAMILIES) <= set(run.ALL_MODELS) and len(set(run.ALL_MODELS)) == len(run.ALL_MODELS)
 
 
 def test_causal_window_hears_the_accompaniment_only_up_to_now():

@@ -14,13 +14,23 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import pandas as pd
+from scipy.stats import wilcoxon
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "j6"))
-from summarise import GEN_DIST, GEN_TO_REAL, PRED, _test  # noqa: E402
+PRED = ("nll_hit", "nll_delta", "nll_intensity")
+GEN_DIST = ("profile_l1", "timing_w1_ms", "intensity_w1")
+GEN_TO_REAL = ("timing_lag1", "distinct_rate", "density_ratio", "timing_lag12", "timing_drift", "profile_stability",
+               "accent_stability", "self_return")
+
+
+def _test(d: pd.Series) -> dict:
+    """Takes where the first model is better (negative difference), and a two-sided Wilcoxon test."""
+    d = d.dropna()
+    return {"first_better_on": int((d < 0).sum()), "takes": int(d.size),
+            "wilcoxon_p": float(wilcoxon(d).pvalue) if (d != 0).any() and d.size > 1 else 1.0}
+
 
 FAMILY_RIVALS = ("MLP", "Transformer_matched", "Transformer", "B2_markov")
 

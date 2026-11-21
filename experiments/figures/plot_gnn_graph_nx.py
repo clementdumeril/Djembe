@@ -1,7 +1,7 @@
 """The graph the network runs on, laid out by networkx from ``djembe.grid.graph_edges``.
 
-    python experiments/gnn/plot_gnn_graph_nx.py            # -> docs/figures/gnn_graph_nx.png and .svg
-    python experiments/gnn/plot_gnn_graph_nx.py --html     # also docs/figures/gnn_graph_interactive.html (needs pyvis)
+    python experiments/figures/plot_gnn_graph_nx.py            # -> docs/figures/gnn_graph_nx.png and .svg
+    python experiments/figures/plot_gnn_graph_nx.py --html     # also docs/figures/gnn_graph_interactive.html (needs pyvis)
 
 V5 setting: a window of 4 cycles, the 4 drums, helix edges. Nothing is placed by hand: the node
 positions come from ``networkx.spring_layout(dim=3, seed=SEED)`` on the edge list. The 3D layout is

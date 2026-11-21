@@ -8,7 +8,6 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 torch = pytest.importorskip("torch")
 
-from djembe import gen_eval as ge  # noqa: E402
 from djembe import generate as gen  # noqa: E402
 from djembe import gnn  # noqa: E402
 from djembe import render  # noqa: E402
@@ -72,21 +71,6 @@ def test_generators_keep_context_and_present_instruments(which):
     assert not g.x[..., 1][~hit].any() and not g.x[..., 2][~hit].any()   # no offset without a stroke
     assert hit[3:].any()                                             # it did generate strokes
     assert real.x[3:].any()                                          # and left the real grid alone
-
-
-def test_compare_is_zero_against_itself():
-    real = synthetic_grid(n_cycles=40)
-    train = [synthetic_grid("Maraka_2", n_cycles=12, seed=2), synthetic_grid("Woloso_1", n_cycles=12, seed=4)]
-    rec = ge.train_recogniser(train)
-    m = ge.compare(real, real, train, rec, start_gen=3, start_real=3)
-    assert m["profile_l1"] == 0 and m["density_ratio"] == pytest.approx(1)
-    assert m["timing_w1"] == 0 and m["intensity_w1"] == 0
-
-
-def test_novelty_of_a_training_take_is_zero():
-    t = synthetic_grid("Maraka_2", seed=2)
-    nov, copy = ge.novelty(t, [t], 0)
-    assert nov == 0 and copy == 1
 
 
 def test_render_is_finite_stereo():
