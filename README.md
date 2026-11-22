@@ -24,9 +24,41 @@ A model learns how the soloist of a Malian jembe ensemble plays (where it strike
 
 Models are always scored on performances they never saw: leave-one-take-out (the rhythm is known from other takes) and leave-one-piece-out (a rhythm never heard), 3 seeds, negative log-likelihood in nats, Wilcoxon tests take by take.
 
-## Status
+## Results
 
-The study runs on a Slurm cluster ([`slurm/README.md`](slurm/README.md)); results will be added here. An earlier run of the same graph network and transformers ([archive](archive/README.md), J6) found the graph network better than a same-size transformer on a rhythm never heard on all 15 held-out takes, for strikes, offsets and intensities.
+15 held-out takes x 3 seeds per protocol, 108 cluster tasks ([`results/study_take.json`](results/study_take.json), [`results/study_piece.json`](results/study_piece.json)). Negative log-likelihood of the real soloist, nats per pulse (strikes) or per stroke (offsets, intensities), lower is better:
+
+| Model (parameters) | Seen rhythm: strikes / offsets / intensities | Never-heard rhythm: strikes / offsets / intensities |
+| :-- | --: | --: |
+| **GNN** (56 k) | **0.407 / -0.948 / 1.221** | **0.435 / -0.537 / 1.238** |
+| Transformer, same size (60 k) | 0.423 / -0.844 / 1.243 | 0.548 / 0.411 / 1.340 |
+| Transformer (181 k) | 0.436 / -0.704 / 1.355 | 0.590 / 1.055 / 1.538 |
+| MLP (59 k) | 0.509 / -0.733 / 1.355 | 0.602 / 0.086 / 1.431 |
+| Markov (B2) | 0.537 / -0.749 / 1.393 | 0.631 / 0.045 / 1.429 |
+| Per position (B1) | 0.597 / -0.573 / 1.396 | 0.645 / -0.281 / 1.432 |
+
+![Soloist prediction per held-out take for each model family](docs/figures/study_families.png)
+
+- **GNN against MLP**: better on 15 of 15 takes for strikes and offsets in both protocols (Wilcoxon p = 0.0001). Given the same numbers without structure, the MLP is only slightly better than the Markov chain on strikes and worse on offsets.
+- **GNN against the same-size transformer**: on a seen rhythm, better on 13 of 15 takes for strikes (p = 0.018) and 14 of 15 for offsets (p = 0.0009), intensities tie (10 of 15). On a rhythm never heard, better on 15 of 15 for strikes and offsets and 14 of 15 for intensities: the transformers stop placing the strokes (offsets worse than the per-position average of the other two rhythms). The larger transformer is worse than the smaller one.
+
+### Which graph network
+
+![Each design change against the reference GNN, per held-out take](docs/figures/study_design.png)
+
+One change at a time from the reference (mean aggregation, one weight matrix per edge type, 3 layers, width 64):
+
+- **What matters most is the previous-cycle edge** (each pulse linked to the same pulse one cycle earlier): without it the network loses on every take for strikes and intensities in both protocols, and on a never-heard rhythm its offsets become worse than the per-position model's. The pulse-to-next-pulse edge matters for offsets on a seen rhythm (worse on 15 of 15 without it) and for timing in generation.
+- **One weight matrix per edge type** (relational message passing, as in an R-GCN): sharing one matrix across the three edge types is worse on every take for strikes. The network has to know whether a neighbour is earlier in time, at the same moment, or one cycle back.
+- **Depth**: one layer is clearly worse (every take, strikes); 2 layers lose on offsets; 3 and 4 layers are close; 6 layers lose on intensities. Width 32 is slightly worse on strikes, width 128 (219 k) worse on intensities.
+- **Aggregation**: the mean is the best choice. Sum is worse (12 of 15 takes for strikes on a seen rhythm, p = 0.010); max ties except on intensities for a never-heard rhythm; attention brings nothing on a seen rhythm and is worse on a never-heard one (13 of 15 takes for strikes, p = 0.004).
+- **The same-pulse edge (hearing the other drums) does not help prediction**: without it the network scores as well on strikes and offsets, even on a rhythm never heard, because the soloist's own last three cycles already tell which rhythm it is in. It matters in generation, where the past is the model's own: without the accompaniment the generated soloist's timing on a never-heard rhythm drifts further from the real one (closer on only 4 of 15 takes, p = 0.03) and its feel is less stable from one half of the take to the other.
+
+### Generated solos
+
+![Repetition of figures and timing coherence of the generated soloists](docs/figures/study_generation.png)
+
+Every model improvises the soloist of each held-out take over the real accompaniment, at temperature 1. None phrases like a real soloist yet: real soloists come back to a figure they already played in 64 % of their cycles, the networks in 31 to 38 %. The MLP is the least coherent (18 %, and successive offsets barely correlated, 0.29 against 0.56 for real soloists). The transformers, weaker in prediction, are slightly closer on these phrase-level measures (significantly only the 181 k one, for repetition). Repetition at the scale of whole cycles is the open problem (see the figure-planner attempt in the [archive](archive/README.md)).
 
 ## Install and quick start
 
