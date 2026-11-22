@@ -1,0 +1,821 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black,citecolor=blue!50!black]{hyperref}
+
+\graphicspath{{../figures/}}
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+
+\definecolor{gnn}{HTML}{2A78D6}
+\definecolor{mlp}{HTML}{EB6834}
+\definecolor{tf}{HTML}{1BAF7A}
+\definecolor{known}{HTML}{9BC3F0}
+\definecolor{hidden}{HTML}{F3C9B6}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newenvironment{keypoint}{\par\smallskip\noindent\begin{minipage}{\linewidth}\rule{\linewidth}{0.4pt}\par\smallskip\noindent\textbf{In short.}~}{\par\smallskip\noindent\rule{\linewidth}{0.4pt}\end{minipage}\par\smallskip}
+
+\title{\textbf{Djembe}\\[4pt]\large Learning and generating the Malian jembe soloist:\\ a graph network against an MLP and a transformer}
+\author{Clément Dumeril}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+From the 15 recorded performances of the IEMP Malian Jembe corpus, a model learns how
+the soloist of a jembe ensemble plays: on which of the 12 pulses of each cycle it
+strikes, how early or late (the micro-timing that gives this music its feel), and how
+hard. It then improvises new solos over the real accompaniment. Three families of
+networks receive exactly the same information and are trained and scored the same way:
+a graph neural network (GNN, 56\,k parameters), a multilayer perceptron (MLP, 59\,k) and
+a transformer in the style of Music Transformer (60\,k and 181\,k). On performances it
+never saw, the GNN predicts the real soloist better than the MLP on 15 of 15 takes and
+better than the same-size transformer on 13 to 15 of 15; on a rhythm absent from
+training it wins on every take. A design study then changes one element of the GNN at a
+time to find out \emph{why} it works: the decisive element is a dedicated link from
+each pulse to the same pulse one cycle earlier, with its own weights. This document
+explains every step in detail, says what each number means, and ends with a critique
+of the pipeline and the experiments that would improve it.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%==========================================================================
+\section{The study on one page}
+%==========================================================================
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=3pt, align=center, font=\small, minimum height=1.05cm, text width=2.55cm, fill=black!3},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, black!70}]
+  \node[box] (c) {\textbf{Corpus}\\15 recordings,\\annotated strokes};
+  \node[box, right=0.55cm of c] (g) {\textbf{Grid}\\cycle $\times$ 12 pulses\\$\times$ 4 drums};
+  \node[box, right=0.55cm of g] (w) {\textbf{Window}\\3 cycles played,\\1 being played};
+  \node[box, right=0.55cm of w] (m) {\textbf{Model}\\GNN, MLP\\or transformer};
+  \node[box, below=1.0cm of m] (p) {\textbf{Probabilities}\\for the soloist's\\next pulse};
+  \node[box, left=0.55cm of p] (s) {\textbf{Draw}\\strike? offset?\\intensity?};
+  \node[box, left=0.55cm of s] (gen) {\textbf{Generated}\\soloist, pulse\\after pulse};
+  \node[box, left=0.55cm of gen] (a) {\textbf{Analyses}\\scores, measures,\\audio};
+  \draw[arr] (c) -- (g); \draw[arr] (g) -- (w); \draw[arr] (w) -- (m); \draw[arr] (m) -- (p);
+  \draw[arr] (p) -- (s); \draw[arr] (s) -- (gen); \draw[arr] (gen) -- (a);
+  \draw[arr, dashed] (s.north) -- node[right, font=\scriptsize, align=left]{written into the grid,\\then the next pulse} (w.south);
+\end{tikzpicture}
+\caption{The pipeline. The model never touches sound: it reads and writes a grid of
+numbers. Sound appears only at the end, when a generated grid is played with drum
+samples.}
+\label{fig:pipeline}
+\end{figure}
+
+\begin{enumerate}
+  \item \textbf{Corpus to grid} (Section~\ref{sec:grid}). Each recording becomes a
+        table: for each cycle, each of its 12 pulses and each of the 4 drums, three
+        numbers: does the drum strike, how loud, how early or late.
+  \item \textbf{The task} (Section~\ref{sec:task}). Show a model 4 consecutive cycles:
+        the first 3 completely, and in the 4th the accompaniment plus the soloist up to
+        pulse $k-1$. Ask it for the probability that the soloist strikes at pulse $k$
+        and, if it does, for a distribution of its offset and of its intensity.
+  \item \textbf{Three models, same question} (Section~\ref{sec:models}). GNN, MLP and
+        transformer read the same numbers and answer in the same form; only the way
+        they combine the numbers differs.
+  \item \textbf{Scores} (Section~\ref{sec:scores}). On a performance the model never
+        saw, how much probability did it give to what the real soloist actually did?
+  \item \textbf{Why the GNN wins} (Section~\ref{sec:design}). Change one element of
+        the GNN at a time and see which change hurts.
+  \item \textbf{Generation} (Section~\ref{sec:gen}). Let each model play the soloist
+        over a whole held-out performance, pulse by pulse, and compare its solo with
+        the real one, by numbers and by ear.
+\end{enumerate}
+
+%==========================================================================
+\section{The music and the data}
+%==========================================================================
+
+\subsection{Jembe ensembles and micro-timing}
+
+A Malian jembe ensemble, as recorded in Bamako, has four drummers: the \textbf{soloist}
+(jembe 1), who improvises; an \textbf{accompanying jembe} (jembe 2), who repeats a short
+pattern; and two bass drums, \textbf{dundun 1 and 2}, whose patterns identify the piece.
+The music repeats in \textbf{cycles} of 12 \textbf{pulses} (4 beats of 3) lasting 1.2 to
+2.6\,s, so a pulse lasts about 100 to 200\,ms.
+
+The pulses are not evenly spaced. In each piece some pulses are systematically played a
+little early and others a little late, by a few milliseconds up to about 20\,ms (Polak
+2010; Polak \& London 2014). This pattern of deviations is the \emph{feel} of the piece;
+a drum machine that plays the 12 pulses evenly sounds wrong to anyone who knows the
+music. Modelling the soloist therefore means modelling three things at once:
+\emph{where} it strikes, \emph{when} exactly, and \emph{how hard}.
+
+\subsection{The IEMP Malian Jembe corpus}
+
+The corpus (Polak, Tarsitani \& Clayton 2018) holds 15 multitrack performances
+(``takes'') of three pieces, each drum on its own microphone, with annotations of every
+stroke: Manjanin (4 takes), Maraka (6), Woloso (5); 1\,955 cycles and 41\,072 strokes,
+of which 15\,622 by the soloist. A take lasts 69 to 241 cycles. The annotations give,
+for each stroke, its drum, its cycle and pulse, its onset time and its peak amplitude;
+the metre file gives the start of each cycle; a form file labels the sections (theme,
+heating up, improvisation) and the breaks.
+
+The corpus is under CC BY-NC-ND 4.0. The code downloads the annotations; nothing from
+the corpus (audio, tables, trained weights) is ever committed, and generated solos are
+rendered with CC0 drum samples, never with the corpus' sounds.
+
+%==========================================================================
+\section{From a recording to a grid}
+\label{sec:grid}
+%==========================================================================
+
+Each take becomes an array $x$ of shape $C \times 12 \times 4 \times 3$: cycle $c$,
+pulse $k \in \{0,\dots,11\}$, drum $i \in \{\text{soloist}, \text{jembe 2}, \text{dundun
+1}, \text{dundun 2}\}$, and three numbers per cell:
+
+\begin{itemize}
+  \item $h \in \{0,1\}$, the \textbf{strike}: does drum $i$ play at pulse $k$ of cycle $c$?
+  \item $\delta$, the \textbf{offset}: how far the stroke is from the even pulse, in
+        fractions of a pulse,
+        \[
+          \delta = \frac{t_\text{stroke} - \left(s_c + \tfrac{k}{12}\,T_c\right)}{T_c/12} - \bar\delta_\text{take},
+        \]
+        with $s_c$ the start of the cycle, $T_c$ its duration and $\bar\delta_\text{take}$
+        the take's median offset. $\delta = +0.1$ means a tenth of a pulse late, about
+        13\,ms. Subtracting the median puts the grid where the drummers actually play.
+  \item $z$, the \textbf{intensity}: the logarithm of the stroke's peak amplitude,
+        standardised per drum and take, $z = (\ln \text{peak} - \text{mean}) / \text{sd}$.
+        $z = +2$ is a stroke two standard deviations louder than that drummer's average.
+\end{itemize}
+Each cycle also carries its duration $\log T_c$ and its section.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=0.95cm,y=0.75cm]
+  \foreach \k in {0,...,11} {\node[font=\scriptsize] at (\k+1,4.6) {\k};}
+  \foreach \i/\n in {4/soloist,3/jembe 2,2/dundun 1,1/dundun 2} {\node[anchor=east,font=\small] at (0.4,\i) {\n};}
+  \foreach \k in {1,...,12} {\foreach \i in {1,...,4} {\draw[black!25] (\k-0.45,\i-0.4) rectangle (\k+0.45,\i+0.4);}}
+  \foreach \k in {1,3,4,6,7,9,10,12} {\fill[black!45] (\k,3) circle (0.2);}
+  \foreach \k in {1,4,6,10} {\fill[black!65] (\k,2) circle (0.2);}
+  \foreach \k in {1,7} {\fill[black!80] (\k,1) circle (0.2);}
+  \foreach \k/\d/\r in {1/0.05/0.30,2/-0.12/0.15,4/0.10/0.26,5/-0.08/0.18,7/0.02/0.28,8/-0.15/0.14,10/0.12/0.24,11/0.0/0.17} {\fill[gnn] (\k+\d*2,4) circle (\r);}
+  \draw[-{Stealth}] (0.6,0) -- (12.8,0) node[right,font=\scriptsize]{time};
+  \node[font=\scriptsize,align=left,anchor=west] at (13.0,4) {size: intensity $z$\\shift: offset $\delta$};
+\end{tikzpicture}
+\caption{One cycle of the grid (illustrative values; jembe 2's pattern is the real one).
+48 cells, each holding (strike, offset, intensity).}
+\label{fig:grid}
+\end{figure}
+
+\paragraph{What the grid leaves out.} At most one stroke per drum and pulse (the
+annotations never have two), so flams and rolls faster than a pulse are absent. The
+\emph{type} of stroke (bass, tone, slap) is not in the grid either; it is read from the
+audio and modelled separately, for rendering only (Section~\ref{sec:audio}).
+
+%==========================================================================
+\section{The task, precisely}
+\label{sec:task}
+%==========================================================================
+
+This is the part to understand before anything else: \emph{what exactly does a model
+predict?}
+
+\subsection{One example is a window of four cycles}
+
+Take four consecutive cycles $c-3, c-2, c-1, c$ of one take. Cycle $c$ is the
+\textbf{target}: the one being played now. Before the soloist plays pulse $k$ of the
+target cycle, the model is told:
+\begin{itemize}
+  \item everything about the three previous cycles: strikes, offsets and intensities of
+        all four drums;
+  \item the accompaniment (jembe 2 and dunduns) of the target cycle;
+  \item what the soloist has already played in the target cycle: pulses $0,\dots,k-1$
+        with their offsets and intensities;
+  \item the piece (only in the ``seen rhythm'' protocol), the sections and the cycle
+        durations.
+\end{itemize}
+It is \textbf{not} told anything about the soloist at pulses $k,\dots,11$ of the target
+cycle: those cells are set to zero and flagged ``hidden''.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=0.55cm,y=0.42cm]
+  \foreach \c/\lab in {0/{cycle $c-3$},1/{cycle $c-2$},2/{cycle $c-1$},3/{target cycle $c$}} {
+    \pgfmathsetmacro{\y}{-\c*5.2}
+    \node[anchor=east, font=\small] at (-0.4,\y-1.5) {\lab};
+    \foreach \i in {0,...,3} {\foreach \k in {0,...,11} {
+      \pgfmathsetmacro{\yy}{\y-\i}
+      \ifnum\c<3
+        \fill[known] (\k,\yy) rectangle (\k+0.9,\yy-0.85);
+      \else
+        \ifnum\i=0
+          \ifnum\k<5 \fill[known] (\k,\yy) rectangle (\k+0.9,\yy-0.85);
+          \else\ifnum\k=5 \fill[gnn] (\k,\yy) rectangle (\k+0.9,\yy-0.85);
+          \else \fill[hidden] (\k,\yy) rectangle (\k+0.9,\yy-0.85); \fi\fi
+        \else \fill[known] (\k,\yy) rectangle (\k+0.9,\yy-0.85); \fi
+      \fi
+    }}
+  }
+  \node[anchor=west, font=\scriptsize] at (12.3,-15.6) {soloist};
+  \node[anchor=west, font=\scriptsize] at (12.3,-16.6) {jembe 2};
+  \node[anchor=west, font=\scriptsize] at (12.3,-17.6) {dundun 1};
+  \node[anchor=west, font=\scriptsize] at (12.3,-18.6) {dundun 2};
+  \draw[-{Stealth}, thick] (7.2,-14.75) node[right, font=\scriptsize]{predicted now (pulse $k=5$)} -- (5.7,-15.55);
+  \fill[known] (16.5,-1) rectangle (17.3,-1.8); \node[anchor=west,font=\scriptsize] at (17.5,-1.4) {known};
+  \fill[hidden] (16.5,-2.5) rectangle (17.3,-3.3); \node[anchor=west,font=\scriptsize] at (17.5,-2.9) {hidden};
+  \fill[gnn] (16.5,-4) rectangle (17.3,-4.8); \node[anchor=west,font=\scriptsize] at (17.5,-4.4) {to predict};
+\end{tikzpicture}
+\caption{What a model sees when it decides pulse $k=5$ of the target cycle: 4 cycles
+$\times$ 12 pulses $\times$ 4 drums = 192 cells. Everything is known except the
+soloist's pulses 5 to 11 of the target cycle.}
+\label{fig:window}
+\end{figure}
+
+\subsection{What the model answers}
+
+For the soloist at pulse $k$ of the target cycle, every model outputs five numbers:
+\begin{itemize}
+  \item a probability $p_k$ that the soloist strikes (through a logit $\ell_k$,
+        $p_k = 1/(1+e^{-\ell_k})$);
+  \item a mean $\mu^\delta_k$ and a spread $\sigma^\delta_k$: if it strikes, its offset
+        is believed to follow a Gaussian $\mathcal N(\mu^\delta_k, (\sigma^\delta_k)^2)$;
+  \item a mean $\mu^z_k$ and a spread $\sigma^z_k$ for its intensity, likewise.
+\end{itemize}
+So the model does not output one guess; it outputs a \emph{belief}, and the spread says
+how sure it is. The probability of the whole soloist cycle factorises pulse by pulse:
+\[
+  p(\text{soloist cycle}) = \prod_{k=0}^{11}\; p(h_k \mid \text{past}_k)\;
+  \Big[p(\delta_k \mid h_k{=}1, \text{past}_k)\; p(z_k \mid h_k{=}1, \text{past}_k)\Big]^{h_k},
+\]
+where $\text{past}_k$ is everything listed above. The offset and intensity terms only
+count when the soloist strikes.
+
+\subsection{Is this ``predicting in a graph''?}
+
+Only in a loose sense, and this is a common source of confusion. The graph is
+\textbf{not} data and is \textbf{not} learned: it is a fixed scaffold drawn over the 192
+cells of a window, saying which cells are neighbours (Section~\ref{sec:gnn}). What is
+predicted are the \emph{values} of 12 particular cells, the soloist's in the target
+cycle, one at a time. The MLP and the transformer answer exactly the same question
+about the same 12 cells without any graph. ``The GNN works better'' therefore means:
+\emph{given the same cells, the network that combines them along the graph assigns more
+probability to what the real soloist did}.
+
+\subsection{Training: random prefixes}
+
+The training takes provide 1\,896 windows in total (each cycle from the fourth one on is
+a target). At each pass over the data, each window gets a random $k \in \{0,\dots,11\}$:
+the soloist's pulses $0..k-1$ are revealed, pulses $k..11$ hidden, and the loss is the
+negative log-likelihood (Section~\ref{sec:scores}) of the real values on the hidden
+pulses. One network thus learns to continue a cycle from any point. All networks: AdamW,
+learning rate $2\cdot10^{-3}$, weight decay $10^{-4}$, cosine schedule, 40 epochs,
+batches of 32, dropout 0.1, gradient clipping at 1; the last epoch is kept.
+
+\subsection{Generation: the same model, used in a loop}
+
+To improvise, start from 3 real cycles, then for each target cycle and each pulse
+$k=0,\dots,11$: run the model, draw a strike with probability $p_k$ (at temperature
+$\tau$, $p_k$ comes from $\ell_k/\tau$), and if it strikes draw an offset and an
+intensity from the two Gaussians; write the result into the grid; go to $k+1$. Once
+the cycle is done it becomes part of the context of the next one. The accompaniment
+stays the real one. This is exactly how a language model writes text, one token after
+another, with pulses instead of words.
+
+%==========================================================================
+\section{Measuring ``better''}
+\label{sec:scores}
+%==========================================================================
+
+\subsection{Negative log-likelihood}
+
+On a held-out take, each model is asked about every soloist pulse in turn (with the
+\emph{real} past revealed), and scored by the negative log-likelihood (NLL) of what
+really happened, in nats (natural logarithm):
+\begin{align*}
+  \text{strikes:}\quad & -\big[h\ln p + (1-h)\ln(1-p)\big] \quad\text{(averaged over pulses)},\\
+  \text{offsets, intensities:}\quad & \tfrac12\ln(2\pi) + \ln\sigma + \frac{(y-\mu)^2}{2\sigma^2}
+  \quad\text{(averaged over strokes)}.
+\end{align*}
+Lower is better: a model is rewarded for giving high probability to what happened and
+punished for being confidently wrong.
+
+\paragraph{Worked examples.}
+\begin{itemize}
+  \item The soloist strikes 69\,\% of pulses. A model that only knows this rate scores
+        $-(0.69\ln 0.69 + 0.31\ln 0.31) = 0.62$ on strikes. Every model must do better
+        than 0.62 to have learned anything about \emph{where}.
+  \item A model says $p=0.9$ and the soloist strikes: $-\ln 0.9 = 0.105$. It says
+        $p=0.9$ and the soloist is silent: $-\ln 0.1 = 2.30$.
+  \item Offsets: a model predicts $\mu = 0.05$, $\sigma = 0.04$ pulse and the stroke
+        comes at $0.08$: $0.919 + \ln 0.04 + \tfrac12(0.75)^2 = -2.02$. Offsets are
+        tiny numbers, so their densities exceed 1 and their NLL is negative. That is
+        normal; only differences matter.
+\end{itemize}
+
+\paragraph{Reading a difference.} A model better by $\Delta$ nats gives the real data
+$e^{\Delta}$ times more probability, per pulse or per stroke. For strikes, GNN 0.407
+against MLP 0.509 is $\Delta = 0.10$: about 11\,\% more probability per pulse, and
+$e^{12\times0.10} \approx 3.4$ times more for a whole cycle of 12 pulses.
+
+\subsection{Protocols}
+
+\begin{itemize}
+  \item \textbf{Seen rhythm} (leave-one-take-out): train on 14 takes, test on the 15th;
+        the test take's piece appears in other training takes; the piece is given.
+  \item \textbf{Never-heard rhythm} (leave-one-piece-out): train on the takes of two
+        pieces, test on every take of the third; the piece is not given. The model must
+        solo over a rhythm it has never heard.
+\end{itemize}
+Each setting is run with 3 seeds. A take's score is the mean over seeds; models are
+compared take by take (``better on 14 of 15 takes'') with a two-sided Wilcoxon
+signed-rank test on the 15 differences. Takes, not strokes, are the unit, because
+strokes of one take are not independent. The 108 runs (15 takes or 3 pieces, 3 seeds,
+two groups of models) ran as a Slurm job array on the Berkeley Savio cluster.
+
+\subsection{Generation measures}
+
+For generated solos there is no likelihood; each generated soloist is compared with the
+real one of the same take:
+\begin{itemize}
+  \item \textbf{figures}: the \emph{figure} of a cycle is its strike pattern. ``Return
+        to a figure'' is the share of cycles whose figure was already played earlier in
+        the take (real soloists: 64\,\%); ``distinct figures'' is the share of
+        cycles whose figure differs from every other cycle (real: 36\,\%);
+  \item \textbf{timing coherence}: the correlation between the timing deviations of two
+        successive strokes (real: 0.56): real soloists tend to stay late or early for a
+        while;
+  \item \textbf{distances}: strike profile over the 12 pulses, timing distribution
+        (Wasserstein distance, in ms), intensity distribution.
+\end{itemize}
+
+%==========================================================================
+\section{The three models}
+\label{sec:models}
+%==========================================================================
+
+All three read the 192 cells of Figure~\ref{fig:window} and answer the five numbers of
+Section~\ref{sec:task} for the soloist's target pulses. They differ only in \emph{how}
+the cells are combined.
+
+\subsection{The MLP: everything at once, no structure}
+\label{sec:mlp}
+
+The window is flattened into one vector of 795 numbers: for each of the 192 cells its
+strike, intensity, offset and known/hidden flag ($192\times4 = 768$), plus the piece
+(3), the section of each cycle (16), the duration of each cycle (4) and which drums are
+present (4). Two hidden layers of 64 units with GELU activations and dropout, then a
+linear layer gives $12\times5$ outputs, the five numbers for each of the 12 soloist
+pulses of the target cycle (59\,k parameters).
+
+Its weakness is structural. Each input has its own weights for each hidden unit. To
+learn ``the soloist tends to repeat at pulse 5 what it played at pulse 5 one cycle
+ago'', the MLP must learn it with the weights of pulse 5, and \emph{again} with the
+weights of pulse 6, 7, and so on, from 1\,900 windows. Nothing tells it that the same
+rule holds at every pulse and in every cycle.
+
+\subsection{The graph network}
+\label{sec:gnn}
+
+\paragraph{Nodes.} Each of the 192 cells is a node. Its input vector (29 numbers)
+holds: strike, intensity, offset and known flag of that cell; whether its drum is
+recorded in the take; which drum it is (4); the piece (3); the section (4); the cycle
+duration; and which pulse it is (one-hot over 12).
+
+\paragraph{Edges.} Three types, drawn once and for all:
+\begin{itemize}
+  \item \textbf{next pulse}: from $(c,k,i)$ to $(c,k{+}1,i)$ along each drum's line,
+        and from pulse 11 to pulse 0 of the next cycle (the ``helix''): ``what this drum
+        just played'';
+  \item \textbf{same pulse}: between the four drums at the same $(c,k)$: ``what the
+        others play at this moment'';
+  \item \textbf{previous cycle}: from $(c{-}1,k,i)$ to $(c,k,i)$: ``what this drum
+        played here one cycle ago''.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.55\linewidth]{gnn_graph_nx.png}
+\caption{The 192-node graph of a window, laid out by networkx: four rings of 12 pulses
+joined into a helix, with same-pulse and previous-cycle edges.}
+\end{figure}
+
+\paragraph{Message passing.} Each node first maps its 29 inputs to a vector $h_v$ of 64
+numbers (a small two-layer network). Then each of 3 layers updates every node at once:
+\begin{align*}
+  m_v &= W_0\, h_v && \text{(the node itself)}\\
+      &+ W_\text{next}\cdot\operatorname{mean}\{h_u : u \text{ is the previous pulse of } v\} && \text{(what was just played)}\\
+      &+ W_\text{same}\cdot\operatorname{mean}\{h_u : u \text{ is another drum at the same pulse}\} && \text{(the ensemble now)}\\
+      &+ W_\text{prev}\cdot\operatorname{mean}\{h_u : u \text{ is the same pulse one cycle earlier}\} && \text{(one cycle ago)}\\[4pt]
+  h_v &\leftarrow \operatorname{LayerNorm}\big(h_v + \operatorname{GELU}(m_v)\big).
+\end{align*}
+In words: every node listens to its neighbours of each type, averages what it hears
+from each type, passes each average through the matrix of that type ($64\times64$
+learned numbers), and adds the result to what it already knew. Finally a linear layer
+reads the five numbers off each soloist node of the target cycle (56\,k parameters in
+total).
+
+\paragraph{What the soloist node at pulse $k$ of the target cycle hears.}
+\begin{itemize}
+  \item after 1 layer: the soloist at pulse $k-1$ (just played), the other three drums
+        at pulse $k$ now, and the soloist at pulse $k$ one cycle ago;
+  \item after 2 layers: also pulse $k$ two cycles ago, pulse $k-1$ one cycle ago,
+        pulse $k-2$ now, and the other drums one pulse earlier or one cycle earlier;
+  \item after 3 layers: pulse $k$ three cycles ago, the whole neighbourhood of
+        ``roughly here, in the last cycles''.
+\end{itemize}
+
+\paragraph{The key property: weight sharing.} The same four matrices
+$W_0, W_\text{next}, W_\text{same}, W_\text{prev}$ are used at every one of the 192
+nodes, for every pulse, cycle and drum. So the rule ``combine what was played here one
+cycle ago in this way'' is learned once and applied everywhere; each training window
+provides many examples of the same rule. Where the MLP must learn 12 copies of a rule,
+the GNN learns one. This is the GNN's \emph{inductive bias}: it is told in advance that
+the music is a cycle, that time runs pulse by pulse, and that the same position recurs
+every cycle.
+
+\subsection{The transformer}
+
+Our own implementation in the style of Music Transformer (Huang et al.\ 2018):
+\begin{itemize}
+  \item an \textbf{encoder} reads the accompaniment as 48 tokens, one per pulse of the
+        window (jembe 2 and the dunduns at that pulse, the section, the cycle duration,
+        the piece, a flag for the target cycle), with bidirectional self-attention;
+  \item a \textbf{decoder} reads the soloist line as 48 tokens, the token at pulse $p$
+        carrying the soloist's values at $p-1$, with causal self-attention (it cannot
+        look ahead) and cross-attention to the encoder;
+  \item positions: a learned embedding of the pulse (0--11), and a learned
+        \textbf{relative-position bias} added to the attention scores,
+        \[
+          \operatorname{softmax}\!\Big(\frac{QK^\top}{\sqrt{d}} + B\Big)V,\qquad B_{ij} = b_\text{head}(j-i),
+        \]
+        so that the model can learn, for instance, that the token 12 pulses back (same
+        pulse, previous cycle) deserves attention (relative attention in the additive
+        form of Raffel et al.\ 2020);
+  \item 2 encoder and 2 decoder layers, 4 heads; width 36 (60\,k parameters, the GNN's
+        size) or 64 (181\,k).
+\end{itemize}
+Attention can in principle discover everything the graph hard-wires, including the
+link to the previous cycle; the question is whether 1\,900 windows are enough to
+discover it in a way that carries over to a new rhythm.
+
+\subsection{Two references without learning}
+
+\textbf{B1, per position}: for each piece, drum and pulse, the strike rate and a
+Gaussian for offset and intensity, estimated from the training takes (the musicological
+description of the feel, turned into a model). \textbf{B2, Markov}: B1 plus memory, the
+strike probability depending on the two previous pulses and the offset on the previous
+stroke's deviation. In the never-heard-rhythm protocol both are fitted with the pieces
+pooled.
+
+%==========================================================================
+\section{Results: the three families}
+\label{sec:results}
+%==========================================================================
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{lrccc|ccc}
+\toprule
+ & & \multicolumn{3}{c|}{Seen rhythm} & \multicolumn{3}{c}{Never-heard rhythm}\\
+Model & Params & Strikes & Offsets & Intens. & Strikes & Offsets & Intens. \\
+\midrule
+\textbf{GNN} & 56\,k & \textbf{0.407} & $\mathbf{-0.948}$ & \textbf{1.221} & \textbf{0.435} & $\mathbf{-0.537}$ & \textbf{1.238} \\
+Transformer & 60\,k & 0.423 & $-0.844$ & 1.243 & 0.548 & $+0.411$ & 1.340 \\
+Transformer & 181\,k & 0.436 & $-0.704$ & 1.355 & 0.590 & $+1.055$ & 1.538 \\
+MLP & 59\,k & 0.509 & $-0.733$ & 1.355 & 0.602 & $+0.086$ & 1.431 \\
+B2, Markov & -- & 0.537 & $-0.749$ & 1.393 & 0.631 & $+0.045$ & 1.429 \\
+B1, per position & -- & 0.597 & $-0.573$ & 1.396 & 0.645 & $-0.281$ & 1.432 \\
+\bottomrule
+\end{tabular}
+\caption{Soloist NLL on held-out takes (nats, lower is better), mean of 15 takes $\times$ 3 seeds.}
+\label{tab:families}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{study_families.png}
+\caption{One dot per held-out take (mean of 3 seeds); bar: mean of the 15 takes.}
+\end{figure}
+
+\paragraph{GNN against MLP.} Better on 15 of 15 takes for strikes and offsets in both
+protocols (Wilcoxon $p = 0.0001$, the smallest possible with 15 takes), and on 14 or 15
+of 15 for intensities. Given the same numbers without structure, the MLP is only
+slightly better than the Markov chain on strikes and worse on offsets.
+
+\paragraph{GNN against the same-size transformer.} On a seen rhythm: better on 13 of 15
+takes for strikes ($p = 0.018$), 14 of 15 for offsets ($p = 0.0009$); intensities tie
+(10 of 15, $p = 0.19$). On a never-heard rhythm: better on 15 of 15 for strikes and
+offsets, 14 of 15 for intensities. There the transformers stop placing the strokes:
+their offset NLL ($+0.41$ and $+1.06$) is worse than B1's per-position average of the
+two other rhythms ($-0.28$). The GNN's offsets on a new rhythm ($-0.54$) are worse than
+on a seen one ($-0.95$) but remain far ahead. The 181\,k transformer is worse than the
+60\,k one: with 15 takes, more parameters means more overfitting.
+
+\paragraph{What ``works better'' means in practice.} On a seen rhythm the GNN gives a
+whole real soloist cycle about 3.4 times more probability than the MLP (strikes alone).
+On a never-heard rhythm it gives each real offset $e^{0.411+0.537} \approx 2.6$ times
+more probability density than the same-size transformer.
+
+%==========================================================================
+\section{Why the GNN wins: the design study}
+\label{sec:design}
+%==========================================================================
+
+To find out which part of the GNN matters, 13 variants each change \emph{one} element of
+the reference (mean aggregation, one matrix per edge type, all three edge types, 3
+layers, width 64), trained and scored exactly like it.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{study_design.png}
+\caption{Each variant minus the reference GNN, per held-out take (positive: the variant
+is worse). Dots: takes; diamond: median.}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{lrcccccc}
+\toprule
+ & & \multicolumn{3}{c}{Seen rhythm} & \multicolumn{3}{c}{Never-heard rhythm} \\
+Variant & Params & Strikes & Offsets & Intens. & Strikes & Offsets & Intens. \\
+\midrule
+Reference GNN & 56\,k & 0.407 & $-0.948$ & 1.221 & 0.435 & $-0.537$ & 1.238 \\
+\midrule
+sum aggregation & 56\,k & 0.418 & $-0.909$ & 1.239 & 0.441 & $-0.533$ & 1.266 \\
+max aggregation & 56\,k & 0.409 & $-0.932$ & 1.222 & 0.436 & $-0.536$ & 1.246 \\
+attention (GAT) & 57\,k & 0.409 & $-0.920$ & 1.222 & 0.440 & $-0.569$ & 1.248 \\
+one matrix for all edges & 32\,k & 0.488 & $-0.853$ & 1.335 & 0.520 & $-0.454$ & 1.367 \\
+no next-pulse edge & 44\,k & 0.426 & $-0.769$ & 1.234 & 0.449 & $-0.681$ & 1.266 \\
+no same-pulse edge & 44\,k & 0.404 & $-0.948$ & 1.205 & 0.435 & $-0.587$ & 1.246 \\
+no previous-cycle edge & 44\,k & 0.528 & $-0.897$ & 1.412 & 0.607 & $-0.009$ & 1.438 \\
+1 layer & 23\,k & 0.460 & $-0.828$ & 1.279 & 0.511 & $-0.627$ & 1.304 \\
+2 layers & 40\,k & 0.408 & $-0.914$ & 1.210 & 0.433 & $-0.433$ & 1.233 \\
+4 layers & 73\,k & 0.407 & $-0.956$ & 1.224 & 0.437 & $-0.579$ & 1.251 \\
+6 layers & 106\,k & 0.412 & $-0.942$ & 1.240 & 0.443 & $-0.541$ & 1.279 \\
+width 32 & 15\,k & 0.416 & $-0.930$ & 1.219 & 0.436 & $-0.606$ & 1.237 \\
+width 128 & 219\,k & 0.405 & $-0.918$ & 1.252 & 0.437 & $-0.464$ & 1.274 \\
+\bottomrule
+\end{tabular}
+\caption{Design study, mean NLL over 15 takes $\times$ 3 seeds. Means can hide
+outliers; the per-take tests below are what the conclusions rest on.}
+\label{tab:design}
+\end{table}
+
+\subsection{What the variants show}
+
+\paragraph{1. The previous-cycle edge is the heart of the model.} Without it the GNN
+loses on every take, for strikes and intensities, in both protocols (0 of 15), and on a
+never-heard rhythm its offsets become worse than the per-position reference. The single
+most useful piece of information for the soloist's pulse $k$ is \emph{what it played at
+pulse $k$ one cycle earlier}: soloists vary figures, but around what they just played.
+
+\paragraph{2. One matrix per edge type.} Sharing one matrix across the three edge types
+(a plain GCN or GraphSAGE layer) loses on every take for strikes. The network has to
+know \emph{which kind} of neighbour a message comes from: a pulse ago, the same moment
+on another drum, or a cycle ago. This is what ``relational'' message passing (R-GCN,
+Schlichtkrull et al.\ 2018) provides.
+
+\paragraph{3. The next-pulse edge} matters for offsets on a seen rhythm (worse on 15 of
+15 without it) and, in generation, for timing coherence: without it successive offsets
+of the generated soloist are almost uncorrelated (0.10 against 0.56 for real soloists).
+
+\paragraph{4. Depth.} One layer is clearly worse (every take, strikes): information
+must travel at least two hops (e.g.\ two cycles back, or a pulse ago in the previous
+cycle). Two layers lose on offsets; three and four are equivalent; six begin to lose
+on intensities. Width 32 is slightly worse on strikes; width 128 (four times the
+parameters) is worse on intensities: more capacity overfits 15 takes.
+
+\paragraph{5. Aggregation.} The mean is the best choice. Sum is worse (12 of 15 takes
+for strikes on a seen rhythm): with sums, a node with more neighbours gets larger
+inputs, which mixes ``how many'' with ``what''. Max ties except on intensities for a new
+rhythm. Attention (GAT style, a learned weight per neighbour) brings nothing on a seen
+rhythm and is worse on a new one (13 of 15 takes for strikes): each node has only one to
+three neighbours per type, so there is little to choose between, and the extra freedom
+does not transfer.
+
+\paragraph{6. The surprise: hearing the other drums does not help prediction.} Without
+the same-pulse edges the soloist nodes receive nothing from the accompaniment, yet the
+GNN predicts as well on strikes and offsets, even on a never-heard rhythm (slightly
+worse on intensities there, 11 of 15 takes). The soloist's own last three cycles
+already tell which rhythm is being played and how. The accompaniment does matter in
+\emph{generation}, where the past is the model's own: on a never-heard rhythm, without
+it, the generated timing drifts further from the real one (closer on only 4 of 15 takes,
+$p = 0.03$) and the feel is less stable over the take.
+
+\begin{keypoint}
+The GNN wins because it is told the shape of the music: a line that moves pulse by
+pulse, and a cycle in which each position recurs, with one learned rule per kind of
+relation, shared across all positions. The MLP has to learn each position separately;
+the transformer has to discover from 1\,900 windows that the token 12 pulses back is
+special, and what it learns does not carry over to a new rhythm. It is \emph{not}
+mainly that the GNN listens to the other drums, as the earlier write-ups claimed.
+\end{keypoint}
+
+%==========================================================================
+\section{Generated solos}
+\label{sec:gen}
+%==========================================================================
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{study_generation.png}
+\caption{Phrase-level measures of the generated soloists (temperature 1) against the
+real soloist (dashed line).}
+\end{figure}
+
+Each model improvised the soloist of every held-out take over the real accompaniment:
+\begin{itemize}
+  \item \textbf{No model phrases like a real soloist yet.} Real soloists return to a
+        figure already played in 64\,\% of their cycles; the networks in 31 to 38\,\%,
+        the MLP in 18\,\%. Generated soloists change figure far more often.
+  \item \textbf{The MLP is the least coherent}, also in timing (successive offsets
+        correlate at 0.29, real 0.56).
+  \item \textbf{The transformers, weaker at prediction, are slightly closer on these
+        phrase measures} (significantly only the 181\,k one, for repetition). A model
+        that predicts the next pulse better does not automatically build better
+        phrases.
+  \item On a never-heard rhythm, the GNN's solos are closer to the real ones than the
+        transformers' in strike profile (13 of 15 takes) and, against the 181\,k one, in
+        timing and intensities.
+\end{itemize}
+
+Why repetition is hard for every model: they draw the 12 pulses one by one. Even if the
+model copies the previous cycle with 90\,\% probability at each pulse, twelve right
+draws in a row happen in only $0.9^{12} \approx 28\,\%$ of cycles. The structure of a
+solo is a decision about the whole cycle, which none of these models makes.
+
+\subsection{Audio}
+\label{sec:audio}
+
+A generated grid is played back by placing each stroke at
+$s_c + \frac{k+\delta}{12}T_c$ with CC0 one-shot samples (djembe bass, tone and slap;
+dundunba and sangban). The jembe stroke type is drawn by a small logistic model trained
+on stroke types read from the soloist's audio (72\,\% correct on held-out takes, chance
+33\,\%; the automatic labels agree with a jembe player's ear on 75\,\% of 105 strokes).
+The gain follows the intensity with the corpus' real spread
+($g = e^{0.64\,z}$ for the soloist, about 11\,dB between $z=-1$ and $z=+1$), soft
+strokes are darker, each stroke damps the previous one on the same drum, strokes are
+slightly detuned so that no two are identical, and a short room reverb is added.
+
+%==========================================================================
+\section{Critique, and how to improve the pipeline}
+\label{sec:critique}
+%==========================================================================
+
+What the results do \emph{not} establish, and the experiment that would address each
+point.
+
+\paragraph{About the comparison.}
+\begin{enumerate}
+  \item \textbf{No hyperparameter search for anyone.} All networks use the same
+        optimiser settings, chosen for the GNN in earlier work. The transformer
+        might gain from a different learning rate, more dropout or more epochs, the MLP
+        from a different size. \emph{Fix}: a small search (learning rate, dropout,
+        width) per family on a validation take, then the same protocol.
+  \item \textbf{Is the transformer handicapped by its positions?} Its pulse embedding
+        is learned per pulse, which may tie it to the rhythms seen. \emph{Test}: a
+        transformer with only the relative bias, or with the bias initialised to favour
+        distance 12; this would show whether the gap is about architecture or about
+        that one prior.
+  \item \textbf{Many tests.} 13 variants $\times$ 3 quantities $\times$ 2 protocols are
+        about 80 tests. The main conclusions ($p = 0.0001$ on 15 of 15 takes) survive a
+        Bonferroni correction; results at $p \approx 0.02$ to $0.05$ should be read as
+        indications.
+  \item \textbf{Players.} The same soloists appear in training and test takes; on a
+        seen rhythm part of the score may be learning a player rather than the music.
+        The never-heard-rhythm protocol is the stronger evidence.
+\end{enumerate}
+
+\paragraph{About the task.}
+\begin{enumerate}[resume]
+  \item \textbf{The accompaniment is barely used.} Prediction works as well without
+        it. Either the soloist really follows its own line more than the others, or the
+        accompaniment is too regular in this corpus to carry information. \emph{Test}:
+        counterfactuals, e.g.\ replace the dundun of the target cycle by another
+        piece's and see whether the predicted soloist changes; or score only the cycles
+        where the accompaniment changes (breaks, transitions).
+  \item \textbf{Window of 4 cycles.} The context length was not studied. \emph{Test}:
+        $K = 2, 8, 16$, scored on the same target cycles.
+  \item \textbf{Stroke types outside the network.} Bass, tone and slap are part of the
+        phrase but drawn afterwards by a separate model. \emph{Fix}: a sixth output per
+        node, the stroke type, learned jointly.
+  \item \textbf{Intensities are standardised per take}, so a take played louder
+        overall looks like any other. Fine for the feel, but it removes dynamics at the
+        scale of the performance.
+\end{enumerate}
+
+\paragraph{About generation.}
+\begin{enumerate}[resume]
+  \item \textbf{Phrase structure} is the main weakness (previous section).
+        \emph{Options}: choose the figure of the whole cycle first and then its
+        details (a two-stage model, started in the archive), or sample with lower
+        temperature on the strike only, or search over whole cycles.
+  \item \textbf{Teacher forcing against free running.} Models are trained with the
+        real past and generate from their own past; small errors can accumulate (the
+        ``no same-pulse'' variant shows it). \emph{Option}: scheduled sampling, i.e.\
+        training partly on the model's own draws.
+  \item \textbf{Evaluation by ear.} The measures capture parts of what a musician
+        hears. \emph{Next}: a blind listening test with several jembe players (real
+        solo, GNN, transformer, MLP, in random order).
+\end{enumerate}
+
+\paragraph{About the data.} 15 takes, 3 pieces, one dundun player, the same sessions:
+every conclusion holds within this corpus. Ornaments faster than a pulse are absent
+from the annotations, so no model can learn them.
+
+%==========================================================================
+\section{Conclusion}
+%==========================================================================
+
+On the task of playing the jembe soloist stroke by stroke over a real accompaniment, a
+small relational graph network beats an MLP and a transformer of the same size, by a
+wide margin on a rhythm never heard. The design study explains why: the network is
+given the shape of the music (pulse after pulse, and the same position one cycle
+earlier) with a separate learned rule for each relation, shared across all positions.
+Mean aggregation, three or four layers and width 64 are the right settings; attention
+adds nothing. The generated solos have a realistic feel but do not yet repeat and vary
+figures the way real soloists do; that is the next problem to solve.
+
+\appendix
+%==========================================================================
+\section{Glossary}
+%==========================================================================
+
+\begin{description}[style=nextline,leftmargin=1.2cm]
+  \item[Cycle, pulse] The repeating unit of the music, here 12 pulses (4 beats of 3).
+  \item[Figure] The soloist's strike pattern in one cycle.
+  \item[Offset $\delta$] How early ($<0$) or late ($>0$) a stroke is, in fractions of a pulse.
+  \item[Window] 4 consecutive cycles: 3 of context and the target cycle.
+  \item[NLL] Negative log-likelihood: how surprised a model is by what really happened.
+  \item[Message passing] Each node updates its vector from its neighbours' vectors
+        through learned matrices.
+  \item[Relational] One learned matrix per type of edge.
+  \item[Inductive bias] What a model is told about the problem before seeing data
+        (here: the cycle structure).
+  \item[Weight sharing] The same weights used at many positions, so one rule is learned
+        once.
+  \item[Temperature] Dividing the strike logit by $\tau$ before drawing: $\tau<1$ more
+        predictable, $\tau>1$ more varied.
+  \item[Teacher forcing] Training with the real past as input, while generation uses
+        the model's own past.
+\end{description}
+
+\section{Code map}
+
+\begin{center}
+\footnotesize
+\begin{tabular}{p{6.2cm}p{8.6cm}}
+\toprule
+File & Role \\
+\midrule
+\code{djembe/dataset.py}, \code{grid.py} & Download, event table, splits, grid, graph edges \\
+\code{djembe/solo\_seq.py} & The task: windows, training on random prefixes, scoring, generation \\
+\code{djembe/archs.py} & GNN and its variants, MLP \\
+\code{djembe/gnn.py} & Node features, reference message-passing layer \\
+\code{djembe/transformer.py} & Transformer with relative attention \\
+\code{djembe/baselines.py} & B1 and B2 \\
+\code{djembe/solo.py} & Generation measures \\
+\code{djembe/strokes.py}, \code{stroke\_types.py}, \code{render.py} & Stroke types and audio rendering \\
+\code{experiments/study/} & Runner, summary, figures \\
+\code{slurm/study\_array.sbatch} & Cluster job array \\
+\code{archive/} & Earlier explorations (tag \code{v0.3-exploration}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Earlier explorations}
+
+Before this study the project explored, and set aside: visualisations of rhythms on a
+circle (Fourier coefficients of strike patterns); recognising the piece from short
+windows (from jembe timing alone, balanced accuracy 0.86); whether the feel is the same
+on the four beats (nearly: 1 to 2\,ms differences against 3 to 20\,ms of feel); GNNs
+with built-in beat or cycle symmetry (never better, at any data size); generating the
+whole ensemble at once (strikes drawn independently mix figures); a live prototype that
+follows a jembe-2 player's cycle from audio (next stroke predicted within 8\,ms); and a
+memory of the soloist's own figures (no gain). They are in \code{archive/}.
+
+\section*{References}
+\begin{itemize}
+  \item Polak, R., Tarsitani, S., \& Clayton, M. (2018). \emph{IEMP Malian Jembe} [Data set]. OSF. \url{https://doi.org/10.17605/OSF.IO/M652X}
+  \item Clayton, M., et al. (2021). The Interpersonal Entrainment in Music Performance Data Collection. \emph{Empirical Musicology Review}, 16(1), 65--84.
+  \item Polak, R. (2010). Rhythmic feel as meter. \emph{Music Theory Online}, 16(4).
+  \item Polak, R., \& London, J. (2014). Timing and meter in Mande drumming from Mali. \emph{Music Theory Online}, 20(1).
+  \item Huang, C.-Z.\,A., et al. (2018). Music Transformer. arXiv:1809.04281.
+  \item Raffel, C., et al. (2020). Exploring the limits of transfer learning with a unified text-to-text transformer. \emph{JMLR}, 21.
+  \item Schlichtkrull, M., et al. (2018). Modeling relational data with graph convolutional networks. ESWC. arXiv:1703.06103.
+  \item Veli\v{c}kovi\'c, P., et al. (2018). Graph attention networks. ICLR. arXiv:1710.10903.
+\end{itemize}
+
+\end{document}
