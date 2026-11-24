@@ -5,7 +5,11 @@
 - ``study_design.png``: each graph-network variant minus the reference GNN, per take
   (positive = worse), both protocols;
 - ``study_generation.png``: how the generated soloists repeat and vary figures and how
-  their timing hangs together, against the real soloist.
+  their timing hangs together, against the real soloist;
+- ``study_echo.png``: the networks against the echo tables of ``tables.py`` (mean NLL,
+  both protocols);
+- ``study_repetition.png``: how close each cycle is to a recent figure, and whether the
+  soloist copies whole figures or pulse by pulse (``repetition.py``).
 
     python experiments/study/plot.py --take results/study_take.json --piece results/study_piece.json --out docs/figures
 """
@@ -143,10 +147,93 @@ def generation(files: dict, out: Path) -> None:
     plt.close(fig)
 
 
+ECHO_ROWS = [("GNN", "GNN (56 k)"), ("Transformer_matched", "Transformer (60 k)"), ("Transformer", "Transformer (181 k)"),
+             ("MLP", "MLP (59 k)"), ("table_echo", "Echo table: same pulse, 3 cycles\n+ previous pulse"),
+             ("table_echo_cycle", "Echo table: same pulse, 3 cycles"), ("table_prev_pulse", "Table: previous pulse"),
+             ("table_position", "Table: pulse only (B1)")]
+TABLE_INK = "#8a8984"
+
+
+def echo(files: dict, tables: str, out: Path) -> None:
+    tab = json.loads(Path(tables).read_text())["summary"]["mean"]
+    means = {}
+    for proto in PROTOCOLS:
+        net = json.loads(Path(files[proto]).read_text())["summary"]["prediction_mean"]
+        means[proto] = {**net, **tab[proto]}
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4.8), layout="constrained", sharey=True)
+    y = np.arange(len(ECHO_ROWS))[::-1]
+    for c, (col, name) in enumerate(PRED.items()):
+        ax = axes[c]
+        style(ax)
+        ax.yaxis.grid(False)
+        ax.xaxis.grid(True, color=GRID, lw=0.6)
+        for yy, (m, _) in zip(y, ECHO_ROWS):
+            a, b = means["take"][m][col], means["piece"][m][col]
+            color = COLOR.get(m, TABLE_INK)
+            ax.plot([a, b], [yy, yy], color=color, lw=1.4, alpha=0.6)
+            ax.plot(a, yy, "o", ms=7, color=color, mec="white", mew=1.2)
+            ax.plot(b, yy, "o", ms=7, mfc="white", mec=color, mew=1.8)
+        ax.axhspan(-0.5, 3.5, color="#f3f2ee", zorder=0)
+        ax.set_title(name, fontsize=10, color=INK, loc="left")
+        ax.set_xlabel("NLL (nats), lower is better", fontsize=8, color=MUTED)
+        if c == 0:
+            ax.set_yticks(y, [lab for _, lab in ECHO_ROWS], fontsize=8)
+    axes[0].plot([], [], "o", color=MUTED, label="rhythm seen in training")
+    axes[0].plot([], [], "o", mfc="white", mec=MUTED, mew=1.8, label="rhythm never heard")
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="outside lower center", ncol=2, fontsize=8.5, frameon=False)
+    fig.suptitle("Networks against tables without learning (shaded: tables of counts). Mean of 15 held-out takes",
+                 fontsize=10.5, color=INK)
+    fig.savefig(out / "study_echo.png", dpi=170)
+    plt.close(fig)
+
+
+REP_MODELS = [("real", "real", "Real soloist"), ("take", "GNN", "GNN"), ("take", "Transformer_matched", "Transformer 60 k"),
+              ("take", "MLP", "MLP")]
+
+
+def repetition(path: str, out: Path) -> None:
+    s = json.loads(Path(path).read_text())["summary"]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(11, 4.4), layout="constrained", gridspec_kw={"width_ratios": [1.5, 1]})
+    for ax in (a, b):
+        style(ax)
+    n = np.arange(7)
+    for proto, m, lab in REP_MODELS:
+        v = [s[f"{proto}/{m}"][f"nearest_{i}"] for i in n]
+        color = COLOR["real_heldout"] if m == "real" else COLOR[m]
+        a.plot(n, v, "-o", color=color, lw=2, ms=6, mec="white", mew=1, label=lab)
+    a.set_xticks(n, ["0\nexact", "1", "2", "3", "4", "5", "6+"], fontsize=8)
+    a.set_xlabel("pulses that differ from the closest of the 3 previous cycles", fontsize=8.5, color=MUTED)
+    a.set_ylabel("share of cycles", fontsize=9, color=INK)
+    a.set_title("How far each cycle is from a recent figure", fontsize=10, color=INK, loc="left")
+    a.legend(fontsize=8, frameon=False)
+    y = np.arange(len(REP_MODELS))[::-1]
+    for yy, (proto, m, lab) in zip(y, REP_MODELS):
+        r = s[f"{proto}/{m}"]
+        color = COLOR["real_heldout"] if m == "real" else COLOR[m]
+        b.plot([r["copy_if_changed"], r["copy_if_copied"]], [yy, yy], color=color, lw=1.6, alpha=0.6)
+        b.plot(r["copy_if_changed"], yy, "o", ms=7, mfc="white", mec=color, mew=1.8)
+        b.plot(r["copy_if_copied"], yy, "o", ms=7, color=color, mec="white", mew=1.2)
+    b.yaxis.grid(False)
+    b.xaxis.grid(True, color=GRID, lw=0.6)
+    b.set_yticks(y, [lab for _, _, lab in REP_MODELS], fontsize=8.5)
+    b.set_xlim(0.55, 0.95)
+    b.set_xlabel("probability of copying pulse k from the previous cycle", fontsize=8.5, color=MUTED)
+    b.set_title("Whole figures or pulse by pulse?", fontsize=10, color=INK, loc="left")
+    b.plot([], [], "o", color=MUTED, label="if every earlier pulse of the cycle was copied")
+    b.plot([], [], "o", mfc="white", mec=MUTED, mew=1.8, label="if one was already changed")
+    fig.legend(*b.get_legend_handles_labels(), loc="outside lower right", ncol=2, fontsize=8, frameon=False)
+    fig.suptitle("Repetition of figures: real soloists against generated ones (rhythm seen in training, "
+                 "15 takes x 3 seeds)", fontsize=10.5, color=INK)
+    fig.savefig(out / "study_repetition.png", dpi=170)
+    plt.close(fig)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--take", default="results/study_take.json")
     ap.add_argument("--piece", default="results/study_piece.json")
+    ap.add_argument("--tables", default="results/study_tables.json")
+    ap.add_argument("--repetition", default="results/study_repetition.json")
     ap.add_argument("--out", default="docs/figures")
     args = ap.parse_args()
     out = Path(args.out)
@@ -155,6 +242,8 @@ def main() -> None:
     families(files, out)
     design(files, out)
     generation(files, out)
+    echo(files, args.tables, out)
+    repetition(args.repetition, out)
     print("->", out)
 
 

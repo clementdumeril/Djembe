@@ -42,6 +42,15 @@ Models are always scored on performances they never saw: leave-one-take-out (the
 - **GNN against MLP**: better on 15 of 15 takes for strikes and offsets in both protocols (Wilcoxon p = 0.0001). Given the same numbers without structure, the MLP is only slightly better than the Markov chain on strikes and worse on offsets.
 - **GNN against the same-size transformer**: on a seen rhythm, better on 13 of 15 takes for strikes (p = 0.018) and 14 of 15 for offsets (p = 0.0009), intensities tie (10 of 15). On a rhythm never heard, better on 15 of 15 for strikes and offsets and 14 of 15 for intensities: the transformers stop placing the strokes (offsets worse than the per-position average of the other two rhythms). The larger transformer is worse than the smaller one.
 
+### What the GNN really knows: the soloist echoes itself
+
+The soloist does what it did at the same pulse one cycle earlier 77 % of the time, and repeats the previous cycle's whole figure in 26 % of cycles. A table of counts built only on that ("what did the soloist play at this pulse in the last three cycles", plus the previous pulse) predicts strikes at 0.425 on a seen rhythm and 0.461 on a never-heard one ([`experiments/study/tables.py`](experiments/study/tables.py), [`results/study_tables.json`](results/study_tables.json)):
+
+![Networks against tables of counts](docs/figures/study_echo.png)
+
+- On a never-heard rhythm, the best table beats the MLP and both transformers on every quantity, on 12 to 15 of 15 takes: they did not learn the general rule "look one cycle back", only the rhythms they saw.
+- The GNN is the only network that learns at least the echo, and it adds a modest, consistent margin on top (seen rhythm: better than the best table on 13 to 14 of 15 takes; +0.02 nats on strikes, +0.13 on offsets, +0.06 on intensities). On a never-heard rhythm its offsets tie with the table.
+
 ### Which graph network
 
 ![Each design change against the reference GNN, per held-out take](docs/figures/study_design.png)
@@ -58,7 +67,15 @@ One change at a time from the reference (mean aggregation, one weight matrix per
 
 ![Repetition of figures and timing coherence of the generated soloists](docs/figures/study_generation.png)
 
-Every model improvises the soloist of each held-out take over the real accompaniment, at temperature 1. None phrases like a real soloist yet: real soloists come back to a figure they already played in 64 % of their cycles, the networks in 31 to 38 %. The MLP is the least coherent (18 %, and successive offsets barely correlated, 0.29 against 0.56 for real soloists). The transformers, weaker in prediction, are slightly closer on these phrase-level measures (significantly only the 181 k one, for repetition). Repetition at the scale of whole cycles is the open problem (see the figure-planner attempt in the [archive](archive/README.md)).
+Every model improvises the soloist of each held-out take over the real accompaniment, at temperature 1. None phrases like a real soloist yet: real soloists come back to a figure they already played in 64 % of their cycles, the networks in 31 to 38 %. The MLP is the least coherent (18 %, and successive offsets barely correlated, 0.29 against 0.56 for real soloists). The transformers, weaker in prediction, are slightly closer on these phrase-level measures (significantly only the 181 k one, for repetition), mostly by returning to older stock figures.
+
+Why the best predictor does not phrase best ([`experiments/study/repetition.py`](experiments/study/repetition.py)):
+
+![Repetition of figures, real and generated](docs/figures/study_repetition.png)
+
+- Pulse by pulse the GNN copies the previous cycle at the right rate (79 %, real 77 %), but only 11 % of its cycles repeat the previous one exactly (real 26 %): it plays near-repetitions, one or two strokes off a recent figure.
+- A real soloist decides on whole figures: having copied every earlier pulse of the cycle, it copies the next one with probability 0.88, after a change only 0.65. The GNN copies with 0.81 and 0.77, almost regardless. Scored pulse by pulse, the training loss gains little from learning that link.
+- It is not drift and not temperature ([`experiments/study/repeat_probe.py`](experiments/study/repeat_probe.py), [`results/study_repeat_probe.json`](results/study_repeat_probe.json), 15 takes): drawn from the real past, the GNN repeats even less (8 % of cycles); at temperature 0.6 it repeats 40 % of cycles but by freezing (90 % of pulses copied). With the real past it gives a repeat of the previous figure 13 % on average where the soloist repeats 26 % of the time; it does tell repeats apart (32 % on real repeats, 6.5 % on the others) but spreads that doubt over twelve pulses. The fix belongs to generation: decide at the level of the cycle (repeat, return, vary), then fill in the details.
 
 ## Install and quick start
 
@@ -84,7 +101,8 @@ python -m djembe.render output/<grid>.npz output/solo.wav --solo-emphasis 1.6   
 | [`djembe/transformer.py`](djembe/transformer.py), [`baselines.py`](djembe/baselines.py) | Transformer with relative attention; B1 and B2 |
 | [`djembe/solo.py`](djembe/solo.py) | Comparing a generated soloist with the real one |
 | [`djembe/strokes.py`](djembe/strokes.py), [`stroke_types.py`](djembe/stroke_types.py), [`render.py`](djembe/render.py) | Bass, tone or slap from the audio and their model; rendering to audio |
-| [`experiments/study/`](experiments/study/), [`slurm/`](slurm/) | The study runner and summary; cluster job array |
+| [`experiments/study/`](experiments/study/), [`slurm/`](slurm/) | The study runner and summary, echo tables, repetition analysis and probes, figures; cluster job array |
+| [`docs/report/djembe_report.pdf`](docs/report/djembe_report.pdf) | The full report: every step explained, and a critique of each choice |
 | [`tests/`](tests/) | Splits without leakage, every architecture on the same task, nothing from the corpus committed |
 | [`archive/`](archive/README.md) | Earlier explorations (recognition, symmetry, humanizing a cycle, live prototype, figure memory) |
 
